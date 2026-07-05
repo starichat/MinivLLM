@@ -67,6 +67,11 @@ def main():
     config["world_size"] = args.world_size
     config["block_size"] = args.block_size
     config["gpu_memory_utilization"] = args.gpu_memory_utilization
+    config["qkv_bias"] = config.get("attention_bias", True)
+    # Qwen2 系列不使用 QK-Norm（QK-Norm 是 Qwen3 的特性）
+    config["use_qk_norm"] = False
+    # base 参数应从 rope_theta 获取，默认 1000000.0
+    config["base"] = config.get("rope_theta", 1000000.0)
 
     # max_tokens 和 max_model_length 的优先级：命令行 > config.json > 默认值
     config["max_num_batch_tokens"] = args.max_tokens
@@ -74,6 +79,15 @@ def main():
         args.max_model_length if args.max_model_length is not None
         else config.get("max_model_length", config.get("max_position_embeddings", 32768))
     )
+    # A single sequence can be up to max_model_length tokens long, so the per-batch
+    # token budget must be at least that large to prefill the longest sequence in
+    # one step. Otherwise the scheduler can never allocate a block for it and the
+    # sequence stalls / the engine OOMs during KV-cache allocation.
+    config["max_num_batch_tokens"] = max(config["max_num_batch_tokens"], config["max_model_length"])
+    # The scheduler's per-batch token cap must also be able to hold the longest
+    # single sequence, otherwise schedule() can never pick it up from the waiting
+    # queue and generation hangs.
+    config["max_num_batched_tokens"] = max(config["max_num_batched_tokens"], config["max_model_length"])
     print(f"config:{config}")
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     llm = LLM(config=config)
@@ -81,12 +95,12 @@ def main():
     # max_tokens is the max number of generated tokens
     # max_model_length is the max total length including prompt
     # both should be set in SamplingParams and help to determine when to stop generation
-    sampling_params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=128)
+    sampling_params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=config["max_model_length"])
     prompts = [
-        "你好，介绍一下自己",# * 15,
-        "list all prime numbers within 100",# * 15,
-        "give me your opinion on the impact of artificial intelligence on society",# * 15,
-    ] #* 30
+        "你好，介绍一下自己",
+        "你是谁",
+        "你是谁开发的",
+    ]
     prompts = [
         tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}],

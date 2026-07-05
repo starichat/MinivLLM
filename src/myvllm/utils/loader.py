@@ -99,6 +99,33 @@ def load_weights_from_checkpoint(model: nn.Module, model_name_or_path: str):
                         except AttributeError:
                             skipped_params.append((custom_name, "Parameter not found"))
 
+            # 1b. Handle QKV bias merge (q_proj.bias + k_proj.bias + v_proj.bias → qkv_projection.bias)
+            elif '.self_attn.q_proj.bias' in hf_name:
+                layer_match = re.search(r'layers\.(\d+)', hf_name)
+                if layer_match:
+                    layer_idx = layer_match.group(1)
+                    k_bias_name = hf_name.replace('q_proj', 'k_proj')
+                    v_bias_name = hf_name.replace('q_proj', 'v_proj')
+
+                    if k_bias_name in hf_weights and v_bias_name in hf_weights:
+                        q_bias = hf_weight
+                        k_bias = hf_weights[k_bias_name]
+                        v_bias = hf_weights[v_bias_name]
+
+                        # Concatenate q, k, v bias
+                        qkv_bias = torch.cat([q_bias, k_bias, v_bias], dim=0)
+
+                        custom_name = f"model.layers.{layer_idx}.self_attn.qkv_projection.bias"
+                        try:
+                            param = model.get_parameter(custom_name)
+                            param.data.copy_(qkv_bias)
+                            loaded_params.add(custom_name)
+                            loaded_params.add(hf_name)
+                            loaded_params.add(k_bias_name)
+                            loaded_params.add(v_bias_name)
+                        except AttributeError:
+                            skipped_params.append((custom_name, "Parameter not found"))
+
             # 2. Handle gate_up merge (gate_proj + up_proj → gate_up)
             elif '.mlp.gate_proj.weight' in hf_name:
                 layer_match = re.search(r'layers\.(\d+)', hf_name)

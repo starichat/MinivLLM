@@ -49,7 +49,7 @@ def main():
     # max_tokens is the max number of generated tokens
     # max_model_length is the max total length including prompt
     # both should be set in SamplingParams and help to determine when to stop generation
-    sampling_params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=128)
+    sampling_params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=config.get("max_model_length", 128))
     prompts = [
         "introduce yourself",# * 15,
         "list all prime numbers within 100",# * 15,

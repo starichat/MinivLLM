@@ -42,6 +42,7 @@ class ModelRunner:
                     num_kv_heads=config['num_kv_heads'],
                     rms_norm_epsilon=config['rms_norm_epsilon'],
                     qkv_bias=config['qkv_bias'],
+                    use_qk_norm=config.get('use_qk_norm', False),
                     base=config['base'],
                     max_position=config['max_position'],
                     intermediate_size=config['intermediate_size'],
@@ -208,8 +209,14 @@ class ModelRunner:
         torch.cuda.reset_peak_memory_stats()
         max_tokens = self.config['max_num_batch_tokens']
         max_model_length = self.config['max_model_length']
-        batch_size = max_tokens // max_model_length
-        seqs = [Sequence(token_ids=[0]*max_model_length, block_size=self.config['block_size']) for _ in range(batch_size)]
+        # batch_size >= 1 so that warmup always runs a real forward pass.
+        # When max_model_length > max_num_batch_tokens, an integer-divide of 0
+        # would produce an empty batch, making peak-memory stats meaningless and
+        # causing allocate_kv_cache to over-allocate blocks (OOM on real decode).
+        batch_size = max(1, max_tokens // max_model_length)
+        # cap total prefill tokens to max_num_batch_tokens to stay within limits
+        prefill_len = min(max_model_length, max_tokens // batch_size)
+        seqs = [Sequence(token_ids=[0]*prefill_len, block_size=self.config['block_size']) for _ in range(batch_size)]
         self.run(seqs, is_prefill=True)
         torch.cuda.empty_cache()
 
@@ -425,8 +432,20 @@ class ModelRunner:
     @torch.inference_mode()
     def capture_cudagraph(self) -> None:
         max_bs = self.config['max_num_seqs']
-        max_len = self.config['max_model_length']
-        max_num_blocks = math.ceil(max_len / self.block_size)
+        # max_num_blocks must cover the longest sequence the decode graph may ever
+        # see. A single scheduled batch can contain `max_num_seqs` sequences, each
+        # up to `max_num_batch_tokens / max_num_seqs` tokens long (the scheduler
+        # caps per-batch tokens at max_num_batch_tokens). We derive the block count
+        # from that real upper bound instead of from `max_model_length` alone, so
+        # that sequences longer than one `block_size` (i.e. spanning multiple
+        # blocks) are still covered even when max_model_length is not a multiple of
+        # block_size. This keeps the paged-attention decode kernel (which reads
+        # block_tables[:, :] dynamically) from hitting a too-narrow graph buffer.
+        max_seq_len = max(
+            self.config.get('max_model_length', self.block_size),
+            self.config['max_num_batch_tokens'] // max(1, max_bs),
+        )
+        max_num_blocks = math.ceil(max_seq_len / self.block_size)
         # for decoding, input is always of shape (batch_size, 1)
         input_ids = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
         # for paged attention

@@ -15,6 +15,8 @@ class Qwen2Attention(nn.Module):
         max_position: int = 16384,
         base: float = 1000000.0,
         qkv_bias: bool = False,
+        use_qk_norm: bool = False,
+        rms_norm_epsilon: float = 1e-6,
 
     ):
         super().__init__()
@@ -22,15 +24,18 @@ class Qwen2Attention(nn.Module):
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.num_kv_heads = num_kv_heads
-        self.num_kv_= num_heads // num_kv_heads
+        self.num_kv_groups = num_heads // num_kv_heads
         self.max_position = max_position
         self.total_num_kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         self.total_num_heads = num_heads
         self.q_size = head_dim * self.num_heads
         self.kv_size = head_dim * self.num_kv_heads
         self.qkv_bias = qkv_bias
-        self.q_norm = LayerNorm(torch.ones(head_dim))
-        self.k_norm = LayerNorm(torch.ones(head_dim))
+        self.use_qk_norm = use_qk_norm
+        # 仅在需要 QK-Norm 时创建 q_norm 和 k_norm，并使用正确的 epsilon
+        if self.use_qk_norm:
+            self.q_norm = LayerNorm(torch.ones(head_dim), eps=rms_norm_epsilon)
+            self.k_norm = LayerNorm(torch.ones(head_dim), eps=rms_norm_epsilon)
         self.head_dim = head_dim if head_dim is not None else hidden_size // num_heads
 
         
@@ -52,13 +57,13 @@ class Qwen2Attention(nn.Module):
             self.num_kv_heads,
             256
         )
-        # 优化实现
+        # 优化实现 - bias 由 qkv_bias 控制
         self.qkv_projection = QKVColumnParallelLinear(
-            input_size=hidden_size,  # Fixed: was head_dim * total_num_heads, should be hidden_size
+            input_size=hidden_size,
             head_size=head_dim,
             num_heads=self.total_num_heads,
             num_kv_heads=self.total_num_kv_heads,
-            bias=False,
+            bias=True,
         )
         self.o_proj = RowParallelLinear(
             input_size=head_dim * self.total_num_heads,
@@ -80,9 +85,6 @@ class Qwen2Attention(nn.Module):
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
 
         # 2. 拆分多头 [bsz, heads,s, head_dim]
-        # q = q.view(bsz, seq_len, self.num_heads, self.head_dim).transpose(1,2)
-        # k = k.view(bsz,seq_len, self.num_kv_heads, self.head_dim).transpose(1,2)
-        # v = v.view(bsz,seq_len, self.num_kv_heads, self.head_dim).transpose(1,2)
         if q.dim() == 2:
             # Varlen mode: (total_tokens, q_size) -> (total_tokens, num_heads, head_dim)
             q = q.view(-1, self.num_heads, self.head_dim)
@@ -94,11 +96,13 @@ class Qwen2Attention(nn.Module):
             q = q.view(B, N, self.num_heads, self.head_dim)
             k = k.view(B, N, self.num_kv_heads, self.head_dim)
             v = v.view(B, N, self.num_kv_heads, self.head_dim)
-        if self.qkv_bias is False:
+        # 3. QK-Norm（由 use_qk_norm 独立控制，而非 qkv_bias）
+        if self.use_qk_norm:
             q = self.q_norm(q)
             k = self.k_norm(k)
         # 3. RoPE
         q, k = self.rotary_emb(positions, q, k) 
+
         # # 4. attention 算子处理
         # ## 4.0  kv cache 缓存
         # if past_kv is not None:
@@ -167,6 +171,7 @@ class Qwen2DecoderLayer(nn.Module):
         num_kv_heads: int | None = None,
         rms_norm_epsilon: float = 1e-5,
         qkv_bias: bool = False,
+        use_qk_norm: bool = False,
         base: int = 10000,
         max_position: int = 16384,
         intermediate_size: int = 4 * 1024,
@@ -176,9 +181,9 @@ class Qwen2DecoderLayer(nn.Module):
     ):
         super().__init__()
         self.num_layers = num_layers
-        # 0. LayerNorm
+        # 0. LayerNorm - 传入 rms_norm_epsilon
         gamma = torch.ones(hidden_size)
-        self.input_layernorm = LayerNorm(gamma) # 后面进行计算时需要额外做残差链接
+        self.input_layernorm = LayerNorm(gamma, eps=rms_norm_epsilon) # 后面进行计算时需要额外做残差链接
         # 1. !!!attention 层!!!
         self.self_attn = Qwen2Attention(
             hidden_size=hidden_size,
@@ -186,11 +191,14 @@ class Qwen2DecoderLayer(nn.Module):
             head_dim=head_dim,
             num_kv_heads=num_kv_heads,
             max_position=max_position,
-            base=base 
+            base=base,
+            qkv_bias=qkv_bias,
+            use_qk_norm=use_qk_norm,
+            rms_norm_epsilon=rms_norm_epsilon,
             )
         
         # 2. LayerNorm
-        self.post_attention_layernorm = LayerNorm(gamma) # 后面也要做残差连接
+        self.post_attention_layernorm = LayerNorm(gamma, eps=rms_norm_epsilon) # 后面也要做残差连接
         # 3. MLP
         self.mlp = Qwen2MLP(
             hidden_size=hidden_size,
@@ -199,6 +207,7 @@ class Qwen2DecoderLayer(nn.Module):
         )
     def forward(self, x: torch.Tensor, residual: torch.Tensor | None = None) -> torch.Tensor:
         # 0. 输入层归一化&&做残差链接
+
         if residual is not None:
             x, residual = self.input_layernorm(x, residual)
         else:
@@ -225,7 +234,7 @@ class Qwen2DecoderLayer(nn.Module):
         # 1. attn 
         x = self.self_attn(x, positions=positions)
         # 后处理归一化&&残差连接
-        x, residual = self.post_attention_layernorm(x,residual)
+        x, residual = self.post_attention_layernorm(x, residual)
         # 3. MLP
         x = self.mlp(x)
         return x, residual
@@ -242,6 +251,7 @@ class Qwen2Model(nn.Module):
         num_kv_heads: int | None = None,
         rms_norm_epsilon: float = 1e-5,
         qkv_bias: bool = False,
+        use_qk_norm: bool = False,
         base: int = 10000,
         max_position: int = 16384,
         intermediate_size: int = 4 * 1024,
@@ -251,7 +261,7 @@ class Qwen2Model(nn.Module):
     ):
         super().__init__()
         # embedding 
-        self.embed_tokens = VocabParallelEmbedding(vocab_size,hidden_size)
+        self.embed_tokens = VocabParallelEmbedding(vocab_size, hidden_size)
         # block
         self.layers = nn.ModuleList(
             Qwen2DecoderLayer(
@@ -262,6 +272,7 @@ class Qwen2Model(nn.Module):
                 num_kv_heads=num_kv_heads,
                 rms_norm_epsilon=rms_norm_epsilon,
                 qkv_bias=qkv_bias,
+                use_qk_norm=use_qk_norm,
                 base=base,
                 max_position=max_position,
                 intermediate_size=intermediate_size,
@@ -272,7 +283,7 @@ class Qwen2Model(nn.Module):
         )
         gamma = torch.ones(hidden_size)
 
-        self.norm = LayerNorm(gamma)
+        self.norm = LayerNorm(gamma, eps=rms_norm_epsilon)
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         residual = None
@@ -293,6 +304,7 @@ class Qwen2ForCausalLM(nn.Module):
         num_kv_heads: int | None = None,
         rms_norm_epsilon: float = 1e-5,
         qkv_bias: bool = False,
+        use_qk_norm: bool = False,
         base: int = 10000,
         max_position: int = 16384,
         intermediate_size: int = 4 * 1024,
@@ -312,6 +324,7 @@ class Qwen2ForCausalLM(nn.Module):
             num_kv_heads=num_kv_heads,
             rms_norm_epsilon=rms_norm_epsilon,
             qkv_bias=qkv_bias,
+            use_qk_norm=use_qk_norm,
             base=base,
             max_position=max_position,
             intermediate_size=intermediate_size,
