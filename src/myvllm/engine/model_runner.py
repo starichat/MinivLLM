@@ -7,6 +7,8 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from myvllm.models.qwen3 import Qwen3ForCausalLM
+from myvllm.models.qwen2 import Qwen2ForCausalLM
+
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import SamplerLayer
 from myvllm.engine.sequence import Sequence
@@ -30,6 +32,24 @@ class ModelRunner:
         path_str = self.config['model_name_or_path']
         model_name = Path(path_str).name
         match model_name:
+            case 'Qwen2-0.5B-Instruct':
+                self.model = Qwen2ForCausalLM(
+                    vocab_size=config['vocab_size'],
+                    hidden_size=config['hidden_size'],
+                    num_heads=config['num_heads'],
+                    head_dim=config['head_dim'],
+                    scale=config['scale'],
+                    num_kv_heads=config['num_kv_heads'],
+                    rms_norm_epsilon=config['rms_norm_epsilon'],
+                    qkv_bias=config['qkv_bias'],
+                    base=config['base'],
+                    max_position=config['max_position'],
+                    intermediate_size=config['intermediate_size'],
+                    ffn_bias=config['ffn_bias'],
+                    num_layers=config['num_layers'],
+                    tie_word_embeddings=config['tie_word_embeddings'],
+                    block_size=self.block_size,
+                )
             case 'Qwen3-0.6B':
                 self.model = Qwen3ForCausalLM(
                     vocab_size=config['vocab_size'],
@@ -416,8 +436,8 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
         # where to read KV values in the cache
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32, device=f'cuda:{self.rank}')
-        # output logits
-        outputs = torch.zeros(max_bs, self.config['vocab_size'], device=f'cuda:{self.rank}')
+        # output hidden_states (compute_logits is applied outside the graph)
+        outputs = torch.zeros(max_bs, self.config['hidden_size'], device=f'cuda:{self.rank}')
 
         # graphs to be captured for different batch sizes
         batch_sizes = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
@@ -440,8 +460,13 @@ class ModelRunner:
 
             with torch.cuda.graph(graph, graph_pool):
                 outputs[:batch_size] = self.model(input_ids[:batch_size])
-                if graph_pool is None:
-                    graph_pool = graph.pool()
+            # pool() must be called AFTER a successful capture (i.e. outside the
+            # `with` block), otherwise it raises "Called CUDAGraph::pool()
+            # without a preceding successful capture". The first capture has no
+            # pool yet, so we obtain one from it and share it across all later
+            # graphs to reuse the same memory pool.
+            if graph_pool is None:
+                graph_pool = graph.pool()
             # store the captured graph
             self.graphs[batch_size] = graph
 
