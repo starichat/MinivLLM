@@ -137,3 +137,29 @@ class BlockManager:
         else:
             assert last_block_for_seq_id in self.used_block_ids, "Last block should be allocated"
             assert self.blocks[last_block_for_seq_id].hash == -1, "Last block should be partial block with hash -1"
+
+    # ===== lookahead decoding: 为序列的临时扩展分配/释放 block =====
+    def allocate_extra_blocks(self, seq: Sequence, num_extra_tokens: int) -> int:
+        """为 seq 分配 num_extra_tokens 个 token 所需的额外 block.
+        返回分配的 block 数量. 调用者负责 deallocate_extra_blocks 回滚."""
+        old_num_tokens = seq.num_tokens
+        seq.num_tokens = old_num_tokens + num_extra_tokens
+        extra_needed = seq.num_blocks - len(seq.block_table)
+        seq.num_tokens = old_num_tokens  # 还原, 等调用者正式扩展
+
+        for _ in range(extra_needed):
+            if len(self.free_block_ids) == 0:
+                raise RuntimeError(f"allocate_extra_blocks: no free blocks (need {extra_needed})")
+            seq.block_table.append(self.free_block_ids[0])
+            self._allocate_block(seq.block_table[-1])
+        return extra_needed
+
+    def deallocate_extra_blocks(self, seq: Sequence, num_extra_blocks: int) -> None:
+        """回滚 allocate_extra_blocks 分配的 block."""
+        for _ in range(num_extra_blocks):
+            if seq.block_table:
+                block_id = seq.block_table.pop()
+                self.blocks[block_id].reset()
+                self.used_block_ids.discard(block_id)
+                if block_id not in self.free_block_ids:
+                    self.free_block_ids.append(block_id)

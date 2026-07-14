@@ -1,4 +1,4 @@
-import torch 
+import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import time
@@ -21,7 +21,7 @@ if __name__ == "__main__":
     # Example usage
     layer = SiluAndMul().cuda()
     input_tensor = torch.randn(8, 4000, 8000).cuda()  # Example input tensor with shape (400, 800)
-    
+
     for _ in range(10):  # Warm-up iterations
         _ = layer(input_tensor)
 

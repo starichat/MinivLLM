@@ -20,6 +20,9 @@ class Sequence:
         self.seq_id = next(Sequence.counter)
         # status
         self.status = SequenceStatus.WAITING
+        # task: "generate" | "embedding" | "reranker"
+        # generate 走自回归 decode; embedding/reranker 只需一次 prefill + pooling, 不走 decode
+        self.task = getattr(sampling_params, "task", "generate")
         # token ids, need copy so that it is a new list, won't be affected by outside changes
         self.token_ids = copy(token_ids)
         # last token
@@ -31,11 +34,16 @@ class Sequence:
         self.num_cached_tokens = 0
         # block_table
         self.block_table = []
+        # pooling 输出 (embedding 的向量 / reranker 的分数), 由 engine 在 prefill 后填充
+        # generate 任务不使用该字段
+        self.output = None
         # sampling_params' related things
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
         self.max_model_length = sampling_params.max_model_length
+        # lookahead decoding: 是否启用 n-gram 并行解码
+        self.lookahead_enabled: bool = getattr(sampling_params, "lookahead_enabled", False)
 
     def __len__(self):
         return self.num_tokens

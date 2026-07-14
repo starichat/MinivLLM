@@ -220,52 +220,49 @@ def flash_attention_prefill(
     head_dim: int,
 ) -> torch.Tensor:
     """
-    Optimized Flash Attention for prefill phase with variable-length sequences.
-    
-    Args:
-        q: (total_tokens, num_heads, head_dim)
-        k: (total_tokens, num_kv_heads, head_dim)
-        v: (total_tokens, num_kv_heads, head_dim)
-        cu_seqlens: cumulative sequence lengths
-        scale: attention scale factor
-    
-    Returns:
-        output: (total_tokens, num_heads, head_dim)
+    DFlash: GQA-aware Flash Attention for prefill.
+
+    GQA 下 Q heads >> KV heads, 加载 K/V 的开销被 Q 摊销.
+    策略: 根据 num_heads / num_kv_heads 比值 (gqa_ratio) 自适应调整 block 大小:
+      - gqa_ratio >= 8  (MQA/高压缩): BLOCK_M 放大, BLOCK_N 缩小 (Q 算力多, KV 带宽省)
+      - gqa_ratio >= 4  (中等 GQA):    BLOCK_M/BLOCK_N 平衡
+      - gqa_ratio < 4   (MHA/低压缩):  BLOCK_M 缩小, BLOCK_N 放大 (KV 数据多)
     """
-    # Make tensors contiguous
     q = q.contiguous()
     k = k.contiguous()
     v = v.contiguous()
-    
-    # Allocate output
     output = torch.empty_like(q)
-    
-    # Conservative block sizes to avoid OOM on shared memory
-    # Shared memory usage ~ BLOCK_M * BLOCK_N * 4 bytes (for float32 attention scores)
-    # + BLOCK_M * head_dim * 4 (for Q)
-    # + BLOCK_N * head_dim * 4 (for K, V)
-    # Want to keep total < 48KB for most GPUs
-    
-    if head_dim <= 64:
-        BLOCK_M = 64
-        BLOCK_N = 64
-    elif head_dim <= 128:
-        BLOCK_M = 32
-        BLOCK_N = 32
+
+    gqa_ratio = num_heads // max(1, num_kv_heads)
+
+    # GQA-aware block sizing
+    if gqa_ratio >= 8:
+        if head_dim <= 64:
+            BLOCK_M, BLOCK_N = 128, 32    # Q 放大, KV 缩小
+        elif head_dim <= 128:
+            BLOCK_M, BLOCK_N = 64, 32
+        else:
+            BLOCK_M, BLOCK_N = 32, 16
+    elif gqa_ratio >= 4:
+        if head_dim <= 64:
+            BLOCK_M, BLOCK_N = 64, 64     # 平衡
+        elif head_dim <= 128:
+            BLOCK_M, BLOCK_N = 32, 32
+        else:
+            BLOCK_M, BLOCK_N = 16, 16
     else:
-        BLOCK_M = 16
-        BLOCK_N = 16
-    
-    # Number of sequences
+        if head_dim <= 64:
+            BLOCK_M, BLOCK_N = 32, 128    # Q 缩小, KV 放大
+        elif head_dim <= 128:
+            BLOCK_M, BLOCK_N = 32, 64
+        else:
+            BLOCK_M, BLOCK_N = 16, 32
+
     num_seqs = cu_seqlens.shape[0] - 1
-    
-    # Find max sequence length to determine grid size
     cu_seqlens_cpu = cu_seqlens.cpu()
     max_seq_len = (cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item()
-    
-    # Calculate grid dimensions - launch all kernels at once
     grid = (triton.cdiv(max_seq_len, BLOCK_M), num_heads, num_seqs)
-    
+
     flash_attention_varlen_kernel[grid](
         q, k, v, output,
         cu_seqlens,
@@ -276,7 +273,6 @@ def flash_attention_prefill(
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
     )
-    
     return output
 
 

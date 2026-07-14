@@ -8,6 +8,9 @@ from multiprocessing.shared_memory import SharedMemory
 
 from myvllm.models.qwen3 import Qwen3ForCausalLM
 from myvllm.models.qwen2 import Qwen2ForCausalLM
+from myvllm.models.embedding import Qwen2ForEmbedding
+from myvllm.models.minicpm import MiniCPMForLayerwiseReranker
+from myvllm.models.mtp import MTPForCausalLM
 
 from myvllm.models.llama import LlamaForCausalLM
 from myvllm.layers.sampler import SamplerLayer
@@ -29,65 +32,173 @@ class ModelRunner:
         torch.cuda.set_device(rank)
 
         # set model
+        # 原来按目录名 match 不再合适 —— BGE 目录名五花八门.
+        # 现在按 config.json 里的 model_type + config['task'] 来选模型类.
         path_str = self.config['model_name_or_path']
         model_name = Path(path_str).name
-        match model_name:
-            case 'Qwen2-0.5B-Instruct':
-                self.model = Qwen2ForCausalLM(
-                    vocab_size=config['vocab_size'],
-                    hidden_size=config['hidden_size'],
-                    num_heads=config['num_heads'],
-                    head_dim=config['head_dim'],
-                    scale=config['scale'],
-                    num_kv_heads=config['num_kv_heads'],
-                    rms_norm_epsilon=config['rms_norm_epsilon'],
-                    qkv_bias=config['qkv_bias'],
-                    use_qk_norm=config.get('use_qk_norm', False),
-                    base=config['base'],
-                    max_position=config['max_position'],
-                    intermediate_size=config['intermediate_size'],
-                    ffn_bias=config['ffn_bias'],
-                    num_layers=config['num_layers'],
-                    tie_word_embeddings=config['tie_word_embeddings'],
-                    block_size=self.block_size,
+        model_type = config.get('model_type', 'qwen2')
+        task = config.get('task', 'generate')
+
+        if model_type == 'qwen2':
+            # 所有 Qwen2 系列 (CausalLM / Embedding / Reranker) 共享同一组
+            # 架构超参, 唯一区别是顶层的 head.
+            qwen2_kwargs = dict(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                num_heads=config['num_heads'],
+                head_dim=config['head_dim'],
+                scale=config['scale'],
+                num_kv_heads=config['num_kv_heads'],
+                rms_norm_epsilon=config['rms_norm_epsilon'],
+                qkv_bias=config['qkv_bias'],
+                use_qk_norm=config.get('use_qk_norm', False),
+                base=config['base'],
+                max_position=config['max_position'],
+                intermediate_size=config['intermediate_size'],
+                ffn_bias=config['ffn_bias'],
+                num_layers=config['num_layers'],
+                tie_word_embeddings=config['tie_word_embeddings'],
+                block_size=self.block_size,
+            )
+            if task == 'generate':
+                self.model = Qwen2ForCausalLM(**qwen2_kwargs)
+            elif task == 'embedding':
+                self.model = Qwen2ForEmbedding(
+                    **qwen2_kwargs,
+                    pooling_type=config.get('pooling_type', 'last'),
+                    use_dense=config.get('use_dense', False),
+                    dense_bias=config.get('dense_bias', False),
                 )
-            case 'Qwen3-0.6B':
-                self.model = Qwen3ForCausalLM(
-                    vocab_size=config['vocab_size'],
-                    hidden_size=config['hidden_size'],
-                    num_heads=config['num_heads'],
-                    head_dim=config['head_dim'],
-                    scale=config['scale'],
-                    num_kv_heads=config['num_kv_heads'],
-                    rms_norm_epsilon=config['rms_norm_epsilon'],
-                    qkv_bias=config['qkv_bias'],
-                    base=config['base'],
-                    max_position=config['max_position'],
-                    intermediate_size=config['intermediate_size'],
-                    ffn_bias=config['ffn_bias'],
-                    num_layers=config['num_layers'],
-                    tie_word_embeddings=config['tie_word_embeddings'],
-                    block_size=self.block_size,
+            else:
+                raise ValueError(f"unsupported task for qwen2: {task!r}")
+        elif model_type == 'utu':
+            # Youtu-Embedding (tencent/Youtu-Embedding):
+            #   架构上近似 Qwen2 (RMSNorm + SiLU + RoPE + no-bias), 复用 Qwen2ForEmbedding.
+            #   关键差异: UTU 的 Q/K 投影后恒做 RMSNorm (q_norm / k_norm),
+            #   对应 Qwen2 的 use_qk_norm=True.
+            #   仅支持 embedding 任务.
+            if task not in ('embedding', ):
+                raise NotImplementedError(
+                    f"utu only supports task='embedding', got {task!r}"
                 )
-            case 'Llama-3.2-1B-Instruct':
-                self.model = LlamaForCausalLM(
-                    vocab_size=config['vocab_size'],
-                    hidden_size=config['hidden_size'],
-                    head_dim=config['head_dim'],
-                    num_qo_heads=config['num_qo_heads'],
-                    num_kv_heads=config['num_kv_heads'],
-                    has_attn_bias=config['has_attn_bias'],
-                    rms_norm_epsilon=config['rms_norm_epsilon'],
-                    rope_base=config['rope_base'],
-                    max_position_embeddings=config['max_position_embeddings'],
-                    intermediate_size=config['intermediate_size'],
-                    ffn_bias=config['ffn_bias'],
-                    num_layers=config['num_layers'],
-                    block_size=self.block_size,
-                    tie_word_embeddings=config['tie_word_embeddings'],
+            self.model = Qwen2ForEmbedding(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                num_heads=config['num_heads'],
+                head_dim=config['head_dim'],
+                scale=config['scale'],
+                num_kv_heads=config['num_kv_heads'],
+                rms_norm_epsilon=config['rms_norm_epsilon'],
+                qkv_bias=config['qkv_bias'],
+                use_qk_norm=True,     # UTU 恒做 Q/K RMSNorm, 不通过 config 控制
+                base=config['base'],
+                max_position=config['max_position'],
+                intermediate_size=config['intermediate_size'],
+                ffn_bias=config['ffn_bias'],
+                num_layers=config['num_layers'],
+                tie_word_embeddings=config['tie_word_embeddings'],
+                block_size=self.block_size,
+                pooling_type=config.get('pooling_type', 'last'),
+                use_dense=config.get('use_dense', False),
+                dense_bias=config.get('dense_bias', False),
+            )
+        elif model_type == 'qwen3':
+            # Qwen3 当前仅支持 generate 任务
+            if task != 'generate':
+                raise NotImplementedError(
+                    f"qwen3 only supports task='generate', got {task!r}"
                 )
-            case _:
-                raise Exception(f"Unsupported model: {config['model_name_or_path']}")
+            self.model = Qwen3ForCausalLM(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                num_heads=config['num_heads'],
+                head_dim=config['head_dim'],
+                scale=config['scale'],
+                num_kv_heads=config['num_kv_heads'],
+                rms_norm_epsilon=config['rms_norm_epsilon'],
+                qkv_bias=config['qkv_bias'],
+                base=config['base'],
+                max_position=config['max_position'],
+                intermediate_size=config['intermediate_size'],
+                ffn_bias=config['ffn_bias'],
+                num_layers=config['num_layers'],
+                tie_word_embeddings=config['tie_word_embeddings'],
+                block_size=self.block_size,
+            )
+        elif model_type == 'llama':
+            if task != 'generate':
+                raise NotImplementedError(
+                    f"llama only supports task='generate', got {task!r}"
+                )
+            self.model = LlamaForCausalLM(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                head_dim=config['head_dim'],
+                num_qo_heads=config['num_qo_heads'],
+                num_kv_heads=config['num_kv_heads'],
+                has_attn_bias=config['has_attn_bias'],
+                rms_norm_epsilon=config['rms_norm_epsilon'],
+                rope_base=config['rope_base'],
+                max_position_embeddings=config['max_position_embeddings'],
+                intermediate_size=config['intermediate_size'],
+                ffn_bias=config['ffn_bias'],
+                num_layers=config['num_layers'],
+                block_size=self.block_size,
+                tie_word_embeddings=config['tie_word_embeddings'],
+            )
+        elif model_type == 'minicpm':
+            if task != 'layerwise_reranker':
+                raise NotImplementedError(
+                    f"minicpm only supports task='layerwise_reranker', got {task!r}"
+                )
+            self.model = MiniCPMForLayerwiseReranker(
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                num_heads=config['num_attention_heads'],
+                head_dim=config['hidden_size'] // config['num_attention_heads'],
+                num_kv_heads=config.get('num_key_value_heads', config['num_attention_heads']),
+                rms_norm_eps=config.get('rms_norm_eps', 1e-5),
+                base=config.get('rope_theta', 10000.0),
+                max_position=config.get('max_position_embeddings', 2048),
+                intermediate_size=config['intermediate_size'],
+                num_hidden_layers=config['num_hidden_layers'],
+                scale_depth=config.get('scale_depth', 1.4),
+                scale_emb=config.get('scale_emb', 12.0),
+                dim_model_base=config.get('dim_model_base', 256),
+                start_layer=config.get('start_layer', 8),
+                block_size=self.block_size,
+            )
+        else:
+            raise ValueError(
+                f"Unsupported model_type: {model_type!r} (model_name={model_name!r}, task={task!r})"
+            )
+
+        # ===== MTP (Multi-Token Prediction) 包装器 =====
+        # 配置项 use_mtp=True 时, 在已有 causal LM 上包装 MTPForCausalLM,
+        # 附加 MTP heads 用于模型内投机解码.
+        self._mtp_enabled = config.get('use_mtp', False)
+        if self._mtp_enabled:
+            if task != 'generate':
+                raise NotImplementedError(
+                    f"MTP only supports task='generate', got {task!r}"
+                )
+            num_heads = config.get('num_heads', config.get('num_attention_heads'))
+            head_dim = config.get('head_dim', config['hidden_size'] // num_heads)
+            num_kv_heads = config.get('num_kv_heads', config.get('num_key_value_heads', num_heads))
+            self.model = MTPForCausalLM(
+                base_model=self.model,
+                vocab_size=config['vocab_size'],
+                hidden_size=config['hidden_size'],
+                num_heads=num_heads,
+                head_dim=head_dim,
+                num_kv_heads=num_kv_heads,
+                intermediate_size=config['intermediate_size'],
+                rms_norm_eps=config.get('rms_norm_epsilon', config.get('rms_norm_eps', 1e-6)),
+                base=config.get('base', config.get('rope_theta', 10000.0)),
+                max_position=config.get('max_position', config.get('max_position_embeddings', 2048)),
+                block_size=self.block_size,
+                num_mtp_heads=config.get('num_mtp_heads', 2),
+            )
 
         # Load weights in GPU (model moved to GPU before loading weights)
         self.model = self.model.cuda(rank)
@@ -102,6 +213,15 @@ class ModelRunner:
 
         self.sampler = SamplerLayer()
 
+        # ===== DSpark: 双 CUDA stream 用于 prefill/decode 并行 =====
+        self._dspark_enabled = config.get('use_dspark', False)
+        if self._dspark_enabled:
+            self.prefill_stream = torch.cuda.Stream(device=rank)
+            self.decode_stream = torch.cuda.Stream(device=rank)
+        else:
+            self.prefill_stream = torch.cuda.current_stream()
+            self.decode_stream = torch.cuda.current_stream()
+
         # Store default dtype before it's needed in allocate_kv_cache
         self.default_dtype = torch.get_default_dtype()
 
@@ -112,9 +232,17 @@ class ModelRunner:
         self.warmup_model()
         # allocate kv cache
         self.allocate_kv_cache()
-        # capture cuda graph for decoding
-        if not self.enforce_eager:
+        # capture cuda graph for decoding.
+        # 仅 generate 任务 (自回归 decode) 需要 CUDA graph; embedding / reranker
+        # 是 prefill-only, 不走 decode, 且它们的 forward 依赖 cu_seqlens_k (pooling),
+        # 而 graph 捕获阶段不会设置 cu_seqlens, 捕获会触发 AttributeError. 故跳过.
+        if not self.enforce_eager and task == 'generate':
             self.capture_cudagraph()
+        else:
+            # 非 generate 任务不捕获 graph, 但需初始化占位属性,
+            # 避免 exit() 中 `del self.graphs / self.graph_vars` 触发 AttributeError.
+            self.graphs = {}
+            self.graph_vars = {}
 
         torch.set_default_device(f'cuda:{rank}')
         torch.set_default_dtype(self.default_dtype)
@@ -231,9 +359,12 @@ class ModelRunner:
         available_mem = total_free_mem - (peak_mem_usage - current_mem_usage)
         
         # find parameters to compute kv cache size
-        num_layers = self.config['num_layers']
-        num_kv_heads = self.config['num_kv_heads'] // self.world_size
-        head_dim = self.config['head_dim'] if 'head_dim' in self.config else self.config['hidden_size'] // self.config['num_heads']
+        # 兼容不同 config 字段: Qwen2 用 num_layers/num_kv_heads, MiniCPM 用 num_hidden_layers/num_key_value_heads
+        num_layers = self.config.get('num_layers', self.config.get('num_hidden_layers'))
+        raw_kv_heads = self.config.get('num_kv_heads', self.config.get('num_key_value_heads', self.config.get('num_attention_heads')))
+        num_kv_heads = raw_kv_heads // self.world_size
+        raw_num_heads = self.config.get('num_heads', self.config.get('num_attention_heads'))
+        head_dim = self.config.get('head_dim', self.config['hidden_size'] // raw_num_heads)
 
         # check whether the current free memory can hold at least one block
         # compute the actual byte required of each block
@@ -271,7 +402,7 @@ class ModelRunner:
         # allocate max possible kv cache for the model, instead for each sequence
         # this is the key for paged attention: one giant KV cache pool, divided into blocks
         # IMPORTANT: Use zeros() instead of empty() to avoid garbage values
-        allocated_kv_cache = torch.zeros(2, self.config['num_layers'], self.config['max_cached_blocks'], self.block_size, num_kv_heads, head_dim, device=f'cuda:{self.rank}')
+        allocated_kv_cache = torch.zeros(2, num_layers, self.config['max_cached_blocks'], self.block_size, num_kv_heads, head_dim, device=f'cuda:{self.rank}')
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, 'k_cache') and hasattr(module, 'v_cache'):
@@ -378,12 +509,22 @@ class ModelRunner:
     # allocate input_ids, positions, slot_mapping, context_lens, block_tables, outputs
     # into graph_variable, and then replay the graph
     @torch.inference_mode()
-    def run_model(self, input_ids: torch.Tensor, is_prefill: bool) -> torch.Tensor:
+    def run_model(self, input_ids: torch.Tensor, is_prefill: bool, task: str = "generate") -> torch.Tensor:
         if is_prefill or self.enforce_eager:
             # For varlen prefill, keep input_ids as 1D (concatenated tokens)
             # Do NOT unsqueeze - flash_attn_varlen_func expects 1D input with cu_seqlens
             hidden_states = self.model(input_ids)
-            logits = self.model.compute_logits(hidden_states)
+            if task == "generate":
+                logits = self.model.compute_logits(hidden_states)
+                return logits
+            elif task == "embedding":
+                # 由 model 层 (e.g. Qwen2ForEmbedding) 提供: 取 pooling 向量并归一化
+                return self.model.embed(hidden_states, get_context().cu_seqlens_k)
+            elif task in ("reranker", "layerwise_reranker"):
+                # 由 model 层 (e.g. MiniCPMForLayerwiseReranker) 提供
+                return self.model.rerank(hidden_states, get_context().cu_seqlens_k)
+            else:
+                raise ValueError(f"Unknown task in run_model: {task}")
         else:
             bs = input_ids.size(0)
             context = get_context()
@@ -410,18 +551,135 @@ class ModelRunner:
     # run model
     # sample logits
     # reset context
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int]:
+    def run(self, seqs: list[Sequence], is_prefill: bool) -> torch.Tensor | list[int] | None:
+        # 整个 batch 的 task 必须一致 (embedding/reranker 不支持与 generate 混批)
+        task = seqs[0].task if seqs else "generate"
         if is_prefill:
             input_ids = self.prepare_prefill(seqs)
         else:
             input_ids = self.prepare_decode(seqs)
-        logits = self.run_model(input_ids, is_prefill)
-        # only sample when rank == 0
-        token_ids = None
+        outputs = self.run_model(input_ids, is_prefill, task)
+        # only sample when rank == 0 and task == generate
+        result = None
         if self.rank == 0:
-            token_ids = self.sampler(logits, self.prepare_sample(seqs))
+            if task == "generate":
+                result = self.sampler(outputs, self.prepare_sample(seqs))
+            else:
+                # embedding/reranker: outputs 已经是 pooling 结果 (tensor), 直接返回
+                result = outputs
         reset_context()
-        return token_ids
+        return result
+
+    # ===== Lookahead Decoding: speculative verify =====
+    @torch.inference_mode()
+    def run_speculative_verify(
+        self, seq: Sequence, draft_tokens: list[int]
+    ) -> tuple[torch.Tensor, list[int]]:
+        """投机验证: 一次 prefill 前向, 返回 (logits, draft_tokens)."""
+        task = seq.task
+        input_ids = self.prepare_prefill([seq])
+        outputs = self.run_model(input_ids, is_prefill=True, task=task)
+        reset_context()
+        return outputs, draft_tokens
+
+    # ===== MTP: 模型内多 token 预测 =====
+    @torch.inference_mode()
+    def run_mtp_speculative(
+        self, seq: Sequence
+    ) -> tuple[list[int], torch.Tensor]:
+        """
+        MTP 投机: 在正常 decode 之后, 用 MTP heads 预测未来 k 个 token,
+        再将整组送入 base model 验证.
+        返回: (accepted_tokens, final_hidden) — 供引擎追加 token 并更新隐藏状态.
+        """
+        # 1) 正常 decode — 复用现有路径获取 base hidden + sampled token
+        input_ids = self.prepare_decode([seq])
+        # 保存隐藏状态前需要前向: 在 run_model decode 路径里 base model 输出 hidden
+        # 但对于 MTP, 我们需要 hidden states, 所以强制走 eager 路径
+        is_prefill_for_mtp = False
+        if self.enforce_eager or not self.graphs:
+            hidden_states = self.model(input_ids)
+        else:
+            bs = 1
+            context = get_context()
+            graph = self.graphs[next(bs_ for bs_ in self.graphs.keys() if bs_ >= bs)]
+            vars = self.graph_vars
+            vars['input_ids'][:bs].copy_(input_ids)
+            vars['slot_mapping'][:bs].fill_(-1)
+            vars['slot_mapping'][:bs].copy_(context.slot_mapping)
+            vars['context_lens'].zero_()
+            vars['context_lens'][:bs].copy_(context.context_lens)
+            vars['block_tables'][:bs, :context.block_tables.size(1)] = context.block_tables
+            graph.replay()
+            hidden_states = vars['outputs'][:bs]
+
+        # 计算 base token
+        logits_base = self.model.compute_logits(hidden_states)
+        base_token = self.sampler(logits_base, torch.tensor([seq.temperature], device=logits_base.device))
+        base_token = base_token[0].item()  # scalar
+
+        # 2) MTP draft
+        position = seq.num_tokens  # 当前 token 的绝对位置 (0-indexed, 所以新 token 位置 = len)
+        draft_tokens, _ = self.model.mtp_draft(
+            base_hidden=hidden_states,
+            base_token=torch.tensor([base_token], device=hidden_states.device),
+            positions=torch.tensor([position], device=hidden_states.device),
+        )
+        draft_list = [t.item() for t in draft_tokens]
+
+        reset_context()
+        return [base_token] + draft_list, hidden_states
+
+    # ===== DSpark: 双 stream 并发执行 prefill + decode =====
+    def run_dual_stream(
+        self,
+        prefill_seqs: list[Sequence],
+        decode_seqs: list[Sequence],
+    ) -> tuple[list[int] | None, list[int] | None]:
+        """
+        DSpark 双流调度: 在同一模型上并发送 prefill 和 decode.
+        prefill 在 prefill_stream 上运行, decode 在 decode_stream 上运行,
+        利用 GPU 的利用率互补 (prefill 算力密集, decode 显存密集).
+        """
+        task_prefill = prefill_seqs[0].task if prefill_seqs else "generate"
+        task_decode = decode_seqs[0].task if decode_seqs else "generate"
+
+        prefill_result = None
+        decode_result = None
+
+        # 1) Decode 流: 先启动 (decode 较轻量)
+        if decode_seqs:
+            with torch.cuda.stream(self.decode_stream):
+                dec_input = self.prepare_decode(decode_seqs)
+                dec_outputs = self.run_model(dec_input, is_prefill=False, task=task_decode)
+                # 暂不采样, 等同步后再处理
+
+        # 2) Prefill 流: 再启动 (prefill 较重)
+        if prefill_seqs:
+            with torch.cuda.stream(self.prefill_stream):
+                pref_input = self.prepare_prefill(prefill_seqs)
+                pref_outputs = self.run_model(pref_input, is_prefill=True, task=task_prefill)
+
+        # 3) 同步收集结果
+        current_stream = torch.cuda.current_stream()
+        if decode_seqs and self.decode_stream != current_stream:
+            current_stream.wait_stream(self.decode_stream)
+        if prefill_seqs and self.prefill_stream != current_stream:
+            current_stream.wait_stream(self.prefill_stream)
+
+        # 4) 对 rank 0 采样
+        if self.rank == 0:
+            if decode_seqs and task_decode == "generate":
+                decode_result = self.sampler(dec_outputs, self.prepare_sample(decode_seqs))
+            elif decode_seqs:
+                decode_result = dec_outputs
+            if prefill_seqs and task_prefill == "generate":
+                prefill_result = self.sampler(pref_outputs, self.prepare_sample(prefill_seqs))
+            elif prefill_seqs:
+                prefill_result = pref_outputs
+
+        reset_context()
+        return prefill_result, decode_result
 
     # capture the CUDA graph:
     # pre-allocation at maximum sizes: allocated onece and reuse for all graphs

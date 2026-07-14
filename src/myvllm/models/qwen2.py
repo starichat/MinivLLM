@@ -17,6 +17,7 @@ class Qwen2Attention(nn.Module):
         qkv_bias: bool = False,
         use_qk_norm: bool = False,
         rms_norm_epsilon: float = 1e-6,
+        block_size: int = 256,
 
     ):
         super().__init__()
@@ -34,8 +35,8 @@ class Qwen2Attention(nn.Module):
         self.use_qk_norm = use_qk_norm
         # 仅在需要 QK-Norm 时创建 q_norm 和 k_norm，并使用正确的 epsilon
         if self.use_qk_norm:
-            self.q_norm = LayerNorm(torch.ones(head_dim), eps=rms_norm_epsilon)
-            self.k_norm = LayerNorm(torch.ones(head_dim), eps=rms_norm_epsilon)
+            self.q_norm = RMSNorm(head_dim, eps=rms_norm_epsilon)
+            self.k_norm = RMSNorm(head_dim, eps=rms_norm_epsilon)
         self.head_dim = head_dim if head_dim is not None else hidden_size // num_heads
 
         
@@ -55,7 +56,7 @@ class Qwen2Attention(nn.Module):
             head_dim,
             1.0,
             self.num_kv_heads,
-            256
+            block_size
         )
         # 优化实现 - bias 由 qkv_bias 控制
         self.qkv_projection = QKVColumnParallelLinear(
@@ -183,7 +184,7 @@ class Qwen2DecoderLayer(nn.Module):
         self.num_layers = num_layers
         # 0. LayerNorm - 传入 rms_norm_epsilon
         gamma = torch.ones(hidden_size)
-        self.input_layernorm = LayerNorm(gamma, eps=rms_norm_epsilon) # 后面进行计算时需要额外做残差链接
+        self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_epsilon) # 后面进行计算时需要额外做残差链接
         # 1. !!!attention 层!!!
         self.self_attn = Qwen2Attention(
             hidden_size=hidden_size,
@@ -195,10 +196,11 @@ class Qwen2DecoderLayer(nn.Module):
             qkv_bias=qkv_bias,
             use_qk_norm=use_qk_norm,
             rms_norm_epsilon=rms_norm_epsilon,
+            block_size=block_size,
             )
         
         # 2. LayerNorm
-        self.post_attention_layernorm = LayerNorm(gamma, eps=rms_norm_epsilon) # 后面也要做残差连接
+        self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_epsilon) # 后面也要做残差连接
         # 3. MLP
         self.mlp = Qwen2MLP(
             hidden_size=hidden_size,
@@ -283,7 +285,7 @@ class Qwen2Model(nn.Module):
         )
         gamma = torch.ones(hidden_size)
 
-        self.norm = LayerNorm(gamma, eps=rms_norm_epsilon)
+        self.norm = RMSNorm(hidden_size, eps=rms_norm_epsilon)
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         residual = None
